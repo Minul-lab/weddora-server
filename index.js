@@ -28,49 +28,13 @@ export async function connectToMongoDB() {
 const connectedClient = await connectToMongoDB();
 const db = connectedClient.db("weddora")
 const users = db.collection("user")
+const sessions = db.collection("session");
 const services = db.collection("services")
 const applications = db.collection("applications")
 const payments = db.collection("payments")
-// Resolve the Better Auth cookie through the client auth endpoint. Never trust
-// userId or role values submitted in an application request body.
-async function authenticate(req, res, next) {
-  try {
-    const cookie = req.get("cookie")
-    const authBaseUrl = process.env.BETTER_AUTH_URL || process.env.CLIENT_URL || "http://localhost:3000"
-    if (!cookie || !authBaseUrl) {
-      return res.status(401).send({ message: "Sign in is required" })
-    }
-
-    const authUrl = new URL("/api/auth/get-session", authBaseUrl)
-    authUrl.searchParams.set("disableCookieCache", "true")
-    const response = await fetch(authUrl, {
-      headers: { cookie },
-      cache: "no-store",
-    })
-    if (!response.ok) {
-      return res.status(401).send({ message: "Your session is invalid or expired" })
-    }
-
-    const authSession = await response.json()
-    if (!authSession?.user?.id || !authSession?.session) {
-      return res.status(401).send({ message: "Sign in is required" })
-    }
-    const databaseUser = await getUserById(authSession.user.id)
-    if (authSession.user.isBlocked === true || databaseUser?.isBlocked === true) {
-      return res.status(403).send({ message: "This account is blocked" })
-    }
-
-    req.authUser = { ...authSession.user, isBlocked: databaseUser?.isBlocked === true }
-    next()
-  } catch (error) {
-    console.error("Could not verify Better Auth session:", error)
-    return res.status(503).send({ message: "Unable to verify your session" })
-  }
-}
-
 function requireRole(role) {
   return (req, res, next) => {
-    if (req.authUser?.role !== role) {
+    if ((req.user?.accountType || req.user?.role) !== role) {
       return res.status(403).send({ message: `Only ${role}s can perform this action` })
     }
     next()
@@ -110,7 +74,37 @@ async function presentApplication(application) {
     } : null,
   }
 }
+const verifyToken = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).send({ message: "Unauthorized" })
+    }
 
+    const token = authHeader.split(" ")[1]
+    const session = await sessions.findOne({ token })
+    if (!session || !session.expiresAt || new Date(session.expiresAt) <= new Date()) {
+      return res.status(401).send({ message: "Unauthorized" })
+    }
+
+    if (!validObjectId(String(session.userId))) {
+      return res.status(401).send({ message: "Unauthorized" })
+    }
+
+    const user = await users.findOne({ _id: new ObjectId(session.userId) })
+    if (!user) {
+      return res.status(401).send({ message: "Unauthorized" })
+    }
+    if (user.isBlocked === true) {
+      return res.status(403).send({ message: "This account is blocked" })
+    }
+
+    req.user = user
+    next()
+  } catch (error) {
+    return res.status(401).send({ message: "Unauthorized" })
+  }
+}
 
 app.get("/", (req, res) => {
   res.send("Hello World! weddora");
@@ -118,19 +112,27 @@ app.get("/", (req, res) => {
 
 //user related api
 
-app.get("/users", async(req,res)=>{
+app.get("/users", verifyToken, requireRole("admin"), async(req,res)=>{
     const cursor = users.find({})
     const result =await cursor.toArray()
     res.send(result)
 })
-app.get("/users/:id/premium", async(req,res)=>{
+app.get("/users/:id/premium", verifyToken, requireRole("vendor"), async(req,res)=>{
+  if (req.params.id !== String(req.user._id)) {
+    return res.status(403).send({ message: "You can only view your own plan" })
+  }
   const id = req.params.id;
   const query = {_id: new ObjectId(id)};
   const result = await users.findOne(query,{projection:{premium:1,   }});
   res.send(result)
 });
-app.patch("/users/:id/role", async(req,res)=>{
+app.patch("/users/:id/role", verifyToken, requireRole("admin"), async(req,res)=>{
   const id = req.params.id;
+  const { role } = req.body || {};
+  if (!validObjectId(id)) return res.status(400).send({ message: "Invalid user ID" });
+  if (role !== "customer" && role !== "vendor") {
+    return res.status(400).send({ message: "Role must be customer or vendor" });
+  }
   
   const query = {_id: new ObjectId(id)};
   const updateDoc = {
@@ -145,7 +147,7 @@ app.patch("/users/:id/role", async(req,res)=>{
 //services  related apis
 app.get("/services", async (req, res) => {
   try {
-    const { search, category, location , vendorId } = req.query;
+    const { search, category, location } = req.query;
 
     const filter = {};
 
@@ -166,10 +168,6 @@ app.get("/services", async (req, res) => {
         $options: "i",
       };
     }
-    if(vendorId){
-      filter.vendorId = vendorId;
-    }
-
     const result = await services.find(filter).toArray();
 
     res.send(result);
@@ -178,56 +176,52 @@ app.get("/services", async (req, res) => {
   }
 });
 // service detail api
-app.get("/services/count", async (req, res) => {
-  const query = {};
-
-  if (req.query.vendorId) {
-    query.vendorId = req.query.vendorId;
+app.get("/services/count", verifyToken, requireRole("vendor"), async (req, res) => {
+  if (req.query.vendorId !== String(req.user._id)) {
+    return res.status(403).send({ message: "You can only count your own services" });
   }
 
-  const count = await services.countDocuments(query);
-
-  res.send({ count: count });
+  const count = await services.countDocuments({ vendorId: String(req.user._id) });
+  res.send({ count });
 });
-app.get("/services/:id",async(req,res)=>{
+app.get("/services/vendor/:id", verifyToken, requireRole("vendor"), async (req, res) => {
+  if (req.params.id !== String(req.user._id)) {
+    return res.status(403).send({ message: "You can only view your own services" });
+  }
+
+  const result = await services.find({ vendorId: String(req.user._id) }).toArray();
+  res.send(result);
+});
+app.get("/services/:id",verifyToken,async(req,res)=>{
   const id = req.params.id;
+  if (!validObjectId(id)) return res.status(400).send({ message: "Invalid service ID" });
   const query = {_id: new ObjectId(id)};
   const result = await services.findOne(query);
   res.send(result)
 })
-app.get("/services/count", async (req, res) => {
-  const query = {};
-
-  if (req.query.vendorId) {
-    query.vendorId = req.query.vendorId;
-  }
-
-  const count = await services.countDocuments(query);
-
-  res.send({ count: count });
-});
-// get services by vendor id
-// app.get("/services/vendor/:id", async (req, res) => {
-//   const vendorId = req.params.id;
-//   const query = { vendorId: vendorId };
-//   const result = await services.find(query).toArray();
-//   res.send(result);
-// });
-app.post("/services",async(req,res)=>{
-    const service = req.body
+app.post("/services",verifyToken,requireRole("vendor"),async(req,res)=>{
+    const service = {
+      ...req.body,
+      vendorId: String(req.user._id),
+      vendorEmail: req.user.email,
+      vendorName: req.user.name,
+    }
     const result  = await services.insertOne(service)
     res.send(result)
 })
-app.delete("/services/:id", async(req,res)=>{
+app.delete("/services/:id",verifyToken,requireRole("vendor"),async(req,res)=>{
   const id = req.params.id;
-  const query = {_id: new ObjectId(id)};
+  if (!validObjectId(id)) return res.status(400).send({ message: "Invalid service ID" });
+  const query = {_id: new ObjectId(id), vendorId: String(req.user._id)};
+  const service = await services.findOne(query);
+  if (!service) return res.status(404).send({ message: "Service not found" });
   const result = await services.deleteOne(query);
   res.send(result)
 })
 
 
 // applications related apis
-app.post("/applications", authenticate, requireRole("customer"), async (req, res) => {
+app.post("/applications", verifyToken, requireRole("customer"), async (req, res) => {
   try {
     const { serviceId, eventDate, eventLocation, message } = req.body || {}
     if (!validObjectId(serviceId)) {
@@ -249,12 +243,12 @@ app.post("/applications", authenticate, requireRole("customer"), async (req, res
 
     const vendorId = String(service.vendorId || "")
     if (!vendorId) return res.status(409).send({ message: "This service has no vendor" })
-    if (vendorId === String(req.authUser.id)) {
+    if (vendorId === String(req.user._id)) {
       return res.status(403).send({ message: "You cannot book your own service" })
     }
 
     const duplicate = await applications.findOne({
-      userId: String(req.authUser.id),
+      userId: String(req.user._id),
       serviceId,
       eventDate,
       status: { $in: ["pending", "accepted", null] },
@@ -269,9 +263,9 @@ app.post("/applications", authenticate, requireRole("customer"), async (req, res
       vendorId,
       vendorName: vendor?.businessName || vendor?.name || "Vendor",
       serviceName: service.serviceName,
-      userId: String(req.authUser.id),
-      userName: req.authUser.name || "Customer",
-      userEmail: req.authUser.email || "",
+      userId: String(req.user._id),
+      userName: req.user.name || "Customer",
+      userEmail: req.user.email || "",
       eventDate,
       eventLocation: eventLocation.trim(),
       message: typeof message === "string" ? message.trim() : "",
@@ -287,12 +281,12 @@ app.post("/applications", authenticate, requireRole("customer"), async (req, res
   }
 })
 
-app.get("/applications/user/:id", authenticate, requireRole("customer"), async (req, res) => {
+app.get("/applications/user/:id", verifyToken, requireRole("customer"), async (req, res) => {
   try {
-    if (req.params.id !== String(req.authUser.id)) {
+    if (req.params.id !== String(req.user._id)) {
       return res.status(403).send({ message: "You can only view your own bookings" })
     }
-    const result = await applications.find({ userId: String(req.authUser.id) }).sort({ createdAt: -1 }).toArray()
+    const result = await applications.find({ userId: String(req.user._id) }).sort({ createdAt: -1 }).toArray()
     const presented = await Promise.all(result.map(presentApplication))
     return res.status(200).send(presented)
   } catch (error) {
@@ -301,9 +295,9 @@ app.get("/applications/user/:id", authenticate, requireRole("customer"), async (
   }
 })
 
-app.get("/applications/vendor/:id", authenticate, requireRole("vendor"), async (req, res) => {
+app.get("/applications/vendor/:id", verifyToken, requireRole("vendor"), async (req, res) => {
   try {
-    const vendorId = String(req.authUser.id)
+    const vendorId = String(req.user._id)
     if (req.params.id !== vendorId) {
       return res.status(403).send({ message: "You can only view requests for your own services" })
     }
@@ -324,11 +318,11 @@ app.get("/applications/vendor/:id", authenticate, requireRole("vendor"), async (
   }
 })
 
-app.patch("/applications/:id/status", authenticate, requireRole("vendor"), async (req, res) => {
+app.patch("/applications/:id/status", verifyToken, requireRole("vendor"), async (req, res) => {
   try {
     const { id } = req.params
     const { status } = req.body || {}
-    const vendorId = String(req.authUser.id)
+    const vendorId = String(req.user._id)
     if (!validObjectId(id)) return res.status(400).send({ message: "Invalid booking request ID" })
     if (status !== "accepted" && status !== "rejected") {
       return res.status(400).send({ message: "Status must be accepted or rejected" })
@@ -363,7 +357,7 @@ app.patch("/applications/:id/status", authenticate, requireRole("vendor"), async
 })
 // payment related apis
 
-app.post("/payments/checkout-verify", async (req, res) => {
+app.post("/payments/checkout-verify", verifyToken, requireRole("vendor"), async (req, res) => {
   try {
     const { sessionId } = req.body;
 
@@ -400,6 +394,10 @@ app.post("/payments/checkout-verify", async (req, res) => {
         success: false,
         message: "Invalid user information",
       });
+    }
+
+    if (metadata.userId !== String(req.user._id)) {
+      return res.status(403).send({ success: false, message: "This payment belongs to another vendor" });
     }
 
     // Insert payment information
