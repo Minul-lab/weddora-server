@@ -5,12 +5,84 @@ import "dotenv/config";
 import Stripe from "stripe";
 const app = express();
 
-app.use(express.json())
 app.use(cors({
   origin: process.env.CLIENT_URL || "http://localhost:3000",
   credentials: true,
 }))
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+
+app.post("/payments/webhook", express.raw({ type: "application/json" }), async (req, res) => {
+  const signature = req.headers["stripe-signature"];
+  if (!signature || !process.env.STRIPE_WEBHOOK_SECRET) {
+    return res.status(400).send({ message: "Stripe webhook signature is missing" });
+  }
+
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      signature,
+      process.env.STRIPE_WEBHOOK_SECRET
+    );
+  } catch (error) {
+    return res.status(400).send({ message: "Invalid Stripe webhook signature" });
+  }
+
+  try {
+    if (event.type === "checkout.session.completed") {
+      const checkoutSession = event.data.object;
+      const vendorId = checkoutSession.metadata?.userId;
+
+      if (
+        checkoutSession.payment_status === "paid" &&
+        validObjectId(vendorId)
+      ) {
+        await users.updateOne(
+          { _id: new ObjectId(vendorId) },
+          { $set: { premium: true, subscriptionPlan: "premium" } }
+        );
+
+        await payments.updateOne(
+          { sessionId: checkoutSession.id },
+          {
+            $setOnInsert: {
+              sessionId: checkoutSession.id,
+              stripeSessionId: checkoutSession.id,
+              stripeSubscriptionId: checkoutSession.subscription || null,
+              vendorId,
+              userId: vendorId,
+              plan: "premium",
+              amount: checkoutSession.amount_total ? checkoutSession.amount_total / 100 : 0,
+              currency: checkoutSession.currency || "usd",
+              status: "completed",
+              payment_status: checkoutSession.payment_status,
+              createdAt: new Date(),
+            },
+          },
+          { upsert: true }
+        );
+      }
+    }
+
+    if (event.type === "customer.subscription.deleted") {
+      const subscription = event.data.object;
+      const vendorId = subscription.metadata?.userId;
+      if (validObjectId(vendorId)) {
+        await users.updateOne(
+          { _id: new ObjectId(vendorId) },
+          { $set: { premium: false, subscriptionPlan: "free" } }
+        );
+      }
+    }
+
+    return res.send({ received: true });
+  } catch (error) {
+    console.error("Stripe webhook processing failed:", error);
+    return res.status(500).send({ message: "Could not process Stripe webhook" });
+  }
+});
+
+app.use(express.json())
 
 const port =process.env.PORT || 8000;
 const client = new MongoClient(
@@ -123,8 +195,12 @@ app.get("/users/:id/premium", verifyToken, requireRole("vendor"), async(req,res)
   }
   const id = req.params.id;
   const query = {_id: new ObjectId(id)};
-  const result = await users.findOne(query,{projection:{premium:1,   }});
-  res.send(result)
+  const result = await users.findOne(query,{projection:{premium:1, subscriptionPlan:1}});
+  if (!result) return res.status(404).send({ message: "User not found" });
+  res.send({
+    premium: result.premium === true || result.subscriptionPlan === "premium",
+    subscriptionPlan: result.subscriptionPlan || (result.premium ? "premium" : "free"),
+  })
 });
 app.patch("/users/:id/role", verifyToken, requireRole("admin"), async(req,res)=>{
   const id = req.params.id;
@@ -166,6 +242,29 @@ app.patch("/users/:id/block", verifyToken, requireRole("admin"), async (req, res
   }
 
   return res.send({ success: true, isBlocked });
+});
+
+app.patch("/users/:id/subscription-plan", verifyToken, requireRole("admin"), async (req, res) => {
+  const { id } = req.params;
+  const { subscriptionPlan } = req.body || {};
+
+  if (!validObjectId(id)) return res.status(400).send({ message: "Invalid user ID" });
+  if (subscriptionPlan !== "free" && subscriptionPlan !== "premium") {
+    return res.status(400).send({ message: "Plan must be free or premium" });
+  }
+
+  const user = await users.findOne({ _id: new ObjectId(id) });
+  if (!user) return res.status(404).send({ message: "User not found" });
+  if ((user.accountType || user.role) !== "vendor") {
+    return res.status(400).send({ message: "Only vendor plans can be changed" });
+  }
+
+  await users.updateOne(
+    { _id: new ObjectId(id) },
+    { $set: { subscriptionPlan, premium: subscriptionPlan === "premium" } }
+  );
+
+  return res.send({ success: true, subscriptionPlan, premium: subscriptionPlan === "premium" });
 });
 
 app.get("/admin/services", verifyToken, requireRole("admin"), async (req, res) => {
@@ -284,7 +383,10 @@ app.get("/services/:id",verifyToken,async(req,res)=>{
   if (!validObjectId(id)) return res.status(400).send({ message: "Invalid service ID" });
   const query = {_id: new ObjectId(id)};
   const result = await services.findOne(query);
-  res.send(result)
+  if (!result) return res.status(404).send({ message: "Service not found" });
+  const vendor = await getUserById(String(result.vendorId || ""));
+  const vendorPremium = vendor?.premium === true || vendor?.subscriptionPlan === "premium";
+  res.send({ ...result, vendorPremium })
 })
 app.post("/services",verifyToken,requireRole("vendor"),async(req,res)=>{
     const service = {
@@ -488,83 +590,13 @@ app.post("/payments/checkout-verify", verifyToken, requireRole("vendor"), async 
       });
     }
 
-    const {
-      status,
-      payment_status,
-      customer_email,
-      metadata,
-      payment_intent,
-      amount_total,
-      currency,
-      subscription,
-    } =
-      await stripe.checkout.sessions.retrieve(sessionId);
-
-    if (status !== "complete" || payment_status !== "paid") {
-      return res.send({
-        success: false,
-        message: "Payment verification failed",
-      });
-    }
-
-    // Check whether this session was already processed
-    const existingSession = await payments.findOne({ sessionId });
-
-    if (existingSession) {
-      return res.send({
-        success: false,
-        message: "Session already exists",
-      });
-    }
-
-    // Validate user ID from Stripe metadata
-    if (!metadata?.userId || !ObjectId.isValid(metadata.userId)) {
-      return res.send({
-        success: false,
-        message: "Invalid user information",
-      });
-    }
-
-    if (metadata.userId !== String(req.user._id)) {
+    const checkoutSession = await stripe.checkout.sessions.retrieve(sessionId);
+    if (checkoutSession.metadata?.userId !== String(req.user._id)) {
       return res.status(403).send({ success: false, message: "This payment belongs to another vendor" });
     }
-
-    // Insert payment information
-    const payment = {
-      sessionId,
-      stripeSessionId: sessionId,
-      stripeSubscriptionId: subscription || null,
-      vendorId: metadata.userId,
-      plan: "premium",
-      amount: amount_total ? amount_total / 100 : 0,
-      currency: currency || "usd",
-      status: "completed",
-      customer_email,
-      userId: metadata.userId,
-      payment_status,
-      payment_intent,
-      createdAt: new Date(),
-    };
-
-    const result = await payments.insertOne(payment);
-
-    // Update user premium status
-    const query = {
-      _id: new ObjectId(metadata.userId),
-    };
-
-    const updatedDoc = {
-      $set: {
-        premium: true,
-      },
-    };
-
-    const updateResult = await users.updateOne(query, updatedDoc);
-
     return res.send({
-      success: true,
-      result,
-      updateResult,
+      success: checkoutSession.status === "complete" && checkoutSession.payment_status === "paid",
+      message: "Plan activation is handled by Stripe webhook confirmation",
     });
   } catch (error) {
     console.error("Payment verification error:", error);
