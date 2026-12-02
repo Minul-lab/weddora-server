@@ -95,7 +95,7 @@ const verifyToken = async (req, res, next) => {
     if (!user) {
       return res.status(401).send({ message: "Unauthorized" })
     }
-    if (user.isBlocked === true) {
+    if (user.isBlocked === true || user.banned === true) {
       return res.status(403).send({ message: "This account is blocked" })
     }
 
@@ -144,6 +144,93 @@ app.patch("/users/:id/role", verifyToken, requireRole("admin"), async(req,res)=>
   res.send(result)
 }
 );
+app.patch("/users/:id/block", verifyToken, requireRole("admin"), async (req, res) => {
+  const id = req.params.id;
+  const { isBlocked } = req.body || {};
+
+  if (!validObjectId(id)) return res.status(400).send({ message: "Invalid user ID" });
+  if (typeof isBlocked !== "boolean") {
+    return res.status(400).send({ message: "isBlocked must be true or false" });
+  }
+  if (id === String(req.user._id)) {
+    return res.status(403).send({ message: "You cannot block your own account" });
+  }
+
+  const result = await users.updateOne(
+    { _id: new ObjectId(id) },
+    { $set: { isBlocked, banned: isBlocked } }
+  );
+
+  if (result.matchedCount === 0) {
+    return res.status(404).send({ message: "User not found" });
+  }
+
+  return res.send({ success: true, isBlocked });
+});
+
+app.get("/admin/services", verifyToken, requireRole("admin"), async (req, res) => {
+  const result = await services.find({}).sort({ createdAt: -1 }).toArray();
+  res.send(result);
+});
+
+app.patch("/admin/services/:id/status", verifyToken, requireRole("admin"), async (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body || {};
+  const allowedStatuses = ["pending", "approved", "rejected", "inactive"];
+
+  if (!validObjectId(id)) return res.status(400).send({ message: "Invalid service ID" });
+  if (!allowedStatuses.includes(status)) {
+    return res.status(400).send({ message: "Choose a valid service status" });
+  }
+
+  const result = await services.updateOne(
+    { _id: new ObjectId(id) },
+    { $set: { status, approvalStatus: status } }
+  );
+
+  if (result.matchedCount === 0) {
+    return res.status(404).send({ message: "Service not found" });
+  }
+
+  return res.send({ success: true, status });
+});
+
+app.delete("/admin/services/:id", verifyToken, requireRole("admin"), async (req, res) => {
+  const { id } = req.params;
+  if (!validObjectId(id)) return res.status(400).send({ message: "Invalid service ID" });
+
+  const result = await services.deleteOne({ _id: new ObjectId(id) });
+  if (result.deletedCount === 0) {
+    return res.status(404).send({ message: "Service not found" });
+  }
+
+  return res.send({ success: true });
+});
+
+app.get("/admin/transactions", verifyToken, requireRole("admin"), async (req, res) => {
+  const transactions = await payments.find({}).sort({ createdAt: -1 }).toArray();
+  const result = await Promise.all(transactions.map(async (transaction) => {
+    const vendorId = String(transaction.vendorId || transaction.userId || "");
+    const vendor = await getUserById(vendorId);
+    const status = transaction.status === "complete" && transaction.payment_status === "paid"
+      ? "completed"
+      : transaction.status || "pending";
+
+    return {
+      _id: transaction._id,
+      vendorId,
+      vendorName: vendor?.businessName || vendor?.name || transaction.vendorName || "Vendor",
+      vendorEmail: vendor?.email || transaction.customer_email || "",
+      plan: transaction.plan || "premium",
+      amount: transaction.amount,
+      currency: transaction.currency,
+      status,
+      createdAt: transaction.createdAt || null,
+    };
+  }));
+
+  res.send(result);
+});
 //services  related apis
 app.get("/services", async (req, res) => {
   try {
@@ -202,6 +289,8 @@ app.get("/services/:id",verifyToken,async(req,res)=>{
 app.post("/services",verifyToken,requireRole("vendor"),async(req,res)=>{
     const service = {
       ...req.body,
+      status: "pending",
+      approvalStatus: "pending",
       vendorId: String(req.user._id),
       vendorEmail: req.user.email,
       vendorName: req.user.name,
@@ -355,6 +444,37 @@ app.patch("/applications/:id/status", verifyToken, requireRole("vendor"), async 
     return res.status(500).send({ message: "Failed to update booking request" })
   }
 })
+
+app.patch("/applications/:id/cancel", verifyToken, requireRole("customer"), async (req, res) => {
+  try {
+    const { id } = req.params
+    const customerId = String(req.user._id)
+    if (!validObjectId(id)) return res.status(400).send({ message: "Invalid booking request ID" })
+
+    const filter = { _id: new ObjectId(id), userId: customerId }
+    const application = await applications.findOne(filter)
+    if (!application) {
+      return res.status(404).send({ message: "Booking request not found" })
+    }
+    if (application.status && application.status !== "pending") {
+      return res.status(409).send({ message: "Only pending requests can be cancelled" })
+    }
+
+    const update = await applications.updateOne(
+      { ...filter, status: { $in: ["pending", null] } },
+      { $set: { status: "cancelled", updatedAt: new Date() } }
+    )
+    if (update.modifiedCount !== 1) {
+      return res.status(409).send({ message: "Only pending requests can be cancelled" })
+    }
+
+    const updated = await applications.findOne(filter)
+    return res.status(200).send(await presentApplication(updated))
+  } catch (error) {
+    console.error("Error cancelling customer booking:", error)
+    return res.status(500).send({ message: "Failed to cancel booking request" })
+  }
+})
 // payment related apis
 
 app.post("/payments/checkout-verify", verifyToken, requireRole("vendor"), async (req, res) => {
@@ -368,7 +488,16 @@ app.post("/payments/checkout-verify", verifyToken, requireRole("vendor"), async 
       });
     }
 
-    const { status, payment_status, customer_email, metadata, payment_intent } =
+    const {
+      status,
+      payment_status,
+      customer_email,
+      metadata,
+      payment_intent,
+      amount_total,
+      currency,
+      subscription,
+    } =
       await stripe.checkout.sessions.retrieve(sessionId);
 
     if (status !== "complete" || payment_status !== "paid") {
@@ -403,11 +532,18 @@ app.post("/payments/checkout-verify", verifyToken, requireRole("vendor"), async 
     // Insert payment information
     const payment = {
       sessionId,
-      status,
+      stripeSessionId: sessionId,
+      stripeSubscriptionId: subscription || null,
+      vendorId: metadata.userId,
+      plan: "premium",
+      amount: amount_total ? amount_total / 100 : 0,
+      currency: currency || "usd",
+      status: "completed",
       customer_email,
       userId: metadata.userId,
       payment_status,
       payment_intent,
+      createdAt: new Date(),
     };
 
     const result = await payments.insertOne(payment);
